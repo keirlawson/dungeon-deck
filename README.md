@@ -54,6 +54,7 @@ pass = "somepassword"
 image = "./swords.png"
 sound = "./epicbattle.mp3"
 repeat = true
+fade-out-ms = 1000
 
 [buttons.second.three]
 playlist = "./songs.m3u"
@@ -64,6 +65,10 @@ text = "press me"
 topic = "some/topic"
 payload = "pressed"
 ```
+
+Set `fade-out-ms` on a sound or playlist button to fade out over that many
+milliseconds when you press the button again. Omit it or use `0` to stop
+immediately. Switching to another sound still stops the previous one immediately.
 
 Possible `device` values are:
 

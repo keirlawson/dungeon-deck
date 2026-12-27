@@ -46,7 +46,7 @@ const DEFAULT_BRIGHTNESS: u8 = 100;
 
 struct Button {
     config: ButtonConfig,
-    playing: bool,
+    playing: Option<Playback>,
     image: Option<DynamicImage>,
     playlist_contents: Option<Vec<PathBuf>>,
 }
@@ -60,11 +60,12 @@ impl Default for Button {
                 image: None,
                 sound: None,
                 repeat: false,
+                fade_out_ms: 0,
                 topic: None,
                 payload: None,
                 playlist: None,
             },
-            playing: false,
+            playing: None,
             image: None,
             playlist_contents: None,
         }
@@ -87,6 +88,8 @@ struct ButtonConfig {
     sound: Option<PathBuf>,
     #[serde(default)]
     repeat: bool,
+    #[serde(default)]
+    fade_out_ms: u32,
     topic: Option<String>,
     payload: Option<String>,
     playlist: Option<PathBuf>,
@@ -353,7 +356,7 @@ fn build_state(
 
                 Button {
                     config: conf,
-                    playing: false,
+                    playing: None,
                     image,
                     playlist_contents,
                 }
@@ -417,9 +420,8 @@ fn handle_press(
     if let Some(idx) = pressed_idx(pressed) {
         debug!("Button {} pressed", idx);
         let button = buttons.get_mut(&idx).unwrap();
-        if button.playing {
-            player.stop();
-            button.playing = false;
+        if let Some(playback) = button.playing.take() {
+            playback.stop(player);
             if let Some(img) = &button.image {
                 if show_play_icon {
                     write_overlayed(idx, img, play_img, deck)?;
@@ -432,22 +434,12 @@ fn handle_press(
         } else if let Some(playlist) = &button.playlist_contents {
             let files: Result<Vec<_>> = playlist.iter().map(decode_file).collect();
             let all = source::from_iter(files?);
-            player.stop();
-            if button.config.repeat {
-                player.append(all.repeat_infinite());
-            } else {
-                player.append(all);
-            }
+            button.playing = Some(Playback::start(player, all, &button.config));
             set_playing(button, idx, stop_img, deck)?;
         } else if let Some(path) = &button.config.sound {
             let source = decode_file(path)?;
             debug!("Playing audio file {:?}", path);
-            player.stop();
-            if button.config.repeat {
-                player.append(source.repeat_infinite());
-            } else {
-                player.append(source);
-            }
+            button.playing = Some(Playback::start(player, source, &button.config));
             set_playing(button, idx, stop_img, deck)?;
         }
 
@@ -472,13 +464,57 @@ fn handle_press(
     Ok(())
 }
 
+enum Playback {
+    Immediate,
+    FadeOnStop(Arc<AtomicBool>),
+}
+
+impl Playback {
+    fn start(player: &Player, sound: impl Source + Send + 'static, config: &ButtonConfig) -> Self {
+        player.stop();
+        if config.repeat {
+            Self::append(player, sound.repeat_infinite(), config.fade_out_ms)
+        } else {
+            Self::append(player, sound, config.fade_out_ms)
+        }
+    }
+
+    fn append(player: &Player, sound: impl Source + Send + 'static, fade_out_ms: u32) -> Self {
+        if fade_out_ms == 0 {
+            player.append(sound);
+            return Self::Immediate;
+        }
+
+        // Fade only this source, leaving the deck responsive and the next sound at full volume.
+        let duration = Duration::from_millis(fade_out_ms.into());
+        let stop = Arc::new(AtomicBool::new(false));
+        let requested = stop.clone();
+        let sound: Box<dyn Source + Send> = Box::new(sound);
+        player.append(
+            sound.periodic_access(Duration::from_millis(5), move |sound| {
+                if requested.swap(false, Ordering::Relaxed) {
+                    let current = std::mem::replace(sound, Box::new(source::Empty::new()));
+                    *sound = Box::new(current.fade_out(duration).take_duration(duration));
+                }
+            }),
+        );
+        Self::FadeOnStop(stop)
+    }
+
+    fn stop(self, player: &Player) {
+        match self {
+            Self::Immediate => player.stop(),
+            Self::FadeOnStop(stop) => stop.store(true, Ordering::Relaxed),
+        }
+    }
+}
+
 fn set_playing(
-    button: &mut Button,
+    button: &Button,
     idx: usize,
     stop_img: &DynamicImage,
     deck: &mut StreamDeck,
 ) -> Result<()> {
-    button.playing = true;
     if let Some(img) = &button.image {
         write_overlayed(idx, img, stop_img, deck)?;
     } else {
@@ -491,4 +527,49 @@ fn decode_file(path: &PathBuf) -> Result<Decoder<BufReader<File>>> {
     let file = BufReader::new(File::open(path)?);
     let source = Decoder::new(file)?;
     Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rodio::buffer::SamplesBuffer;
+
+    // One sample per millisecond, consumed in memory without an audio device.
+    fn samples() -> SamplesBuffer {
+        SamplesBuffer::new(
+            1.try_into().unwrap(),
+            1000.try_into().unwrap(),
+            vec![1.0; 20],
+        )
+    }
+
+    #[test]
+    fn stop_is_immediate_by_default_or_with_zero_duration() {
+        for settings in ["", "fade-out-ms = 0"] {
+            let config = toml::from_str(settings).unwrap();
+            let (player, mut output) = Player::new();
+            let playback = Playback::start(&player, samples(), &config);
+            assert!(output.by_ref().take(5).all(|sample| sample == 1.0));
+            playback.stop(&player);
+            assert_eq!(output.next(), Some(0.0));
+            assert!(player.empty());
+        }
+    }
+
+    #[test]
+    fn stop_fades_a_repeating_playlist_then_releases_the_player() {
+        let config = toml::from_str("fade-out-ms = 10\nrepeat = true").unwrap();
+        let (player, mut output) = Player::new();
+        let playlist = source::from_iter([samples(), samples()]);
+        let playback = Playback::start(&player, playlist, &config);
+        assert!(output.by_ref().take(35).all(|sample| sample == 1.0));
+        playback.stop(&player);
+        let tail: Vec<_> = output.by_ref().take(11).collect();
+        assert_eq!(tail[0], 1.0);
+        assert_eq!(tail[5], 0.5);
+        assert_eq!(tail[10], 0.0);
+        assert!(tail.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(player.empty());
+        assert_eq!(player.volume(), 1.0);
+    }
 }
